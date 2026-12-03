@@ -272,6 +272,7 @@ tbody tr:last-child td{border-bottom:none}
           <div class="resultado-info">
             <div class="resultado-msg" id="resultadoMsg"></div>
             <div class="resultado-detail" id="resultadoDetail"></div>
+            <div class="resultado-alerta-tag hidden" id="resultadoAlertaTag" style="margin-top:6px;font-size:12px;font-weight:600;color:#B45309">⚠️ Estoque possui itens tageados incorretamente, valor disponível se encontra divergente</div>
           </div>
         </div>
       </div>
@@ -447,8 +448,11 @@ async function fetchTodosEstoqueZenerp() {
 
 // Busca no ZenERP a que tipo de endereço cada produto pertence (MAQUINAS/PECAS), via
 // /material/report/stockCube (mesma fonte usada em disponibilidade.html). Um produto pode
-// aparecer em endereços de mais de um tipo — por isso o valor é um array de tags.
-// Retorna { codigo: ['MAQUINAS'|'PECAS', ...] }, ou null se a API falhar.
+// aparecer em endereços de mais de um tipo — por isso o valor é um array de tags. Também
+// detecta produtos com endereço cadastrado com tag fora do padrão (ex.: "PEC"/"pec" em vez
+// de "PECAS"), caso que já causou saldo divergente nos itens 100078/100079.
+// Retorna { tipos: { codigo: ['MAQUINAS'|'PECAS', ...] }, divergentes: { codigo: true } },
+// ou null se a API falhar.
 async function fetchTipoEnderecoZenerp() {
   const jsonBodyFisico = {
     code: "/material/report/stockCube",
@@ -482,15 +486,32 @@ async function fetchTipoEnderecoZenerp() {
   }
 
   const tipos = {};
+  const divergentes = {};
   json.forEach(row => {
     const codigo = String(row.product_code || '').trim();
     const tag = row.address_tags;
-    if (!codigo || (tag !== 'MAQUINAS' && tag !== 'PECAS')) return;
-    if (!tipos[codigo]) tipos[codigo] = [];
-    if (!tipos[codigo].includes(tag)) tipos[codigo].push(tag);
+    if (!codigo) return;
+    if (tag === 'MAQUINAS' || tag === 'PECAS') {
+      if (!tipos[codigo]) tipos[codigo] = [];
+      if (!tipos[codigo].includes(tag)) tipos[codigo].push(tag);
+      return;
+    }
+    // Endereço com tag fora do padrão (ex.: "PEC", "pec", "pecas", "MAQ", "maq", "maquinas")
+    // — mesmo problema de cadastro que já causou saldo divergente nos itens 100078/100079.
+    if (isTagEnderecoDivergente(tag)) divergentes[codigo] = true;
   });
 
-  return tipos;
+  return { tipos, divergentes };
+}
+
+// Detecta variações fora do padrão da tag de endereço (deveria ser exatamente 'MAQUINAS' ou
+// 'PECAS'): abreviações ("PEC"/"MAQ") ou qualquer diferença de maiúsculas/minúsculas.
+function isTagEnderecoDivergente(tag) {
+  if (tag == null) return false;
+  const t = String(tag).trim();
+  if (!t || t === 'MAQUINAS' || t === 'PECAS') return false;
+  const norm = t.toUpperCase();
+  return norm === 'PEC' || norm === 'PECAS' || norm === 'MAQ' || norm === 'MAQUINAS';
 }
 
 // Busca no ZenERP a quantidade reservada por produto: soma dos pedidos com status PREPARED,
@@ -558,6 +579,7 @@ let SESSION = null;
 let enderecosMap = {}, statusMap = {}, dbRowId = null;
 let estoqueZenMap = {}; // cache do estoque ZenERP por código, usado pelos KPIs (Total/Disponíveis/Indisponíveis)
 let tipoEnderecoMap = {}; // cache código -> ['MAQUINAS'|'PECAS', ...], usado no filtro Máquinas/Peças do modal
+let enderecoTagDivergenteMap = {}; // cache código -> true, quando o produto tem algum endereço com tag fora do padrão (ex.: "PEC"/"pec" em vez de "PECAS")
 let lastUpdateEnd = '', lastUpdateSta = '';
 let lastUpdateEstoqueZen = ''; // marca da última vez que a atualização geral de estoque (ZenERP) rodou com sucesso — só em memória, não persistida
 
@@ -712,13 +734,16 @@ async function syncReservasToDisponibilidade(newRes,ts){
 // (ex.: item cadastrado no catálogo, mas nunca importado via planilha) e os adiciona no
 // enderecosMap, salvando no banco (sales2_data) para que passem a aparecer nos KPIs e na consulta.
 async function refreshEstoqueZen(){
-  const [todos,tipos]=await Promise.all([
+  const [todos,tiposResultado]=await Promise.all([
     fetchTodosEstoqueZenerp(),
     fetchTipoEnderecoZenerp()
   ]);
   if(!todos)return;
 
-  if(tipos)tipoEnderecoMap=tipos;
+  if(tiposResultado){
+    tipoEnderecoMap=tiposResultado.tipos;
+    enderecoTagDivergenteMap=tiposResultado.divergentes;
+  }
 
   lastUpdateEstoqueZen=new Date().toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
   todos.forEach(item=>{estoqueZenMap[item.codigo]=item.saldo;});
@@ -914,8 +939,10 @@ async function verificarDisponibilidade() {
   const icon = document.getElementById('resultadoIcon');
   const msg = document.getElementById('resultadoMsg');
   const detail = document.getElementById('resultadoDetail');
+  const alertaTag = document.getElementById('resultadoAlertaTag');
 
   box.classList.remove('resultado-ok', 'resultado-nok');
+  alertaTag.classList.add('hidden');
 
   // --- Cálculo original (saldo local = enderecosMap - statusMap) — comentado para reverter facilmente ---
   // if (qtd <= consultaItem.saldo) {
@@ -964,6 +991,7 @@ async function verificarDisponibilidade() {
     msg.textContent = 'QUANTIDADE INDISPONÍVEL — CONSULTAR INTERNAMENTE';
     detail.textContent = `Quantidade solicitada: ${Number(qtd).toLocaleString('pt-BR')} un`;
   }
+  if (enderecoTagDivergenteMap[consultaItem.codigo]) alertaTag.classList.remove('hidden');
   box.style.display = 'flex';
 }
 
